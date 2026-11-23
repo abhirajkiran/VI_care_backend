@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import get_db
-from app.core.security import get_current_user_id
+from app.core.security import get_current_user_id, get_optional_current_user_id
 from app.models.appointment import Appointment
 from app.models.patient import Patient
 from app.schemas.appointment import (
@@ -26,19 +26,41 @@ router = APIRouter()
 async def get_appointments(
     patientId: Optional[str] = Query(None),
     doctorId: Optional[str] = Query(None),
+    hospitalId: Optional[str] = Query(None),
+    department: Optional[str] = Query(None),
+    status: Optional[str] = Query(None),
+    date: Optional[str] = Query(None),
+    search: Optional[str] = Query(None),
     db: AsyncSession = Depends(get_db),
-    current_patient_id: str = Depends(get_current_user_id),
+    current_user_id: Optional[str] = Depends(get_optional_current_user_id),
 ):
-    """Returns patient visit appointments."""
-    target_patient_id = patientId or current_patient_id
+    """Returns visit appointments for patient app and web admin portal."""
     stmt = select(Appointment)
 
-    if target_patient_id:
-        stmt = stmt.where(Appointment.patient_id == target_patient_id)
-    if doctorId:
-        stmt = stmt.where(Appointment.doctor_id == doctorId)
+    # If patientId explicitly supplied, filter by it
+    if patientId:
+        stmt = stmt.where(Appointment.patient_id == patientId)
+    elif current_user_id and (current_user_id.startswith("pt_") or current_user_id.startswith("patient_")):
+        p_check = await db.execute(select(Patient).where(Patient.id == current_user_id))
+        if p_check.scalar_one_or_none():
+            stmt = stmt.where(Appointment.patient_id == current_user_id)
 
-    stmt = stmt.order_by(Appointment.appointment_date.desc())
+    if doctorId and doctorId != "All":
+        stmt = stmt.where(Appointment.doctor_id == doctorId)
+    if hospitalId and hospitalId != "All":
+        stmt = stmt.where(Appointment.hospital_id == hospitalId)
+    if department and department != "All":
+        stmt = stmt.where(Appointment.department == department)
+    if status and status != "All":
+        stmt = stmt.where(Appointment.status.ilike(status))
+    if date:
+        try:
+            d_val = datetime.strptime(date, "%Y-%m-%d").date()
+            stmt = stmt.where(Appointment.appointment_date == d_val)
+        except Exception:
+            pass
+
+    stmt = stmt.order_by(Appointment.appointment_date.desc(), Appointment.created_at.desc())
     result = await db.execute(stmt)
     appts = result.scalars().all()
     return [AppointmentResponse.model_validate(a) for a in appts]
@@ -48,17 +70,22 @@ async def get_appointments(
 async def book_appointment(
     payload: AppointmentCreate,
     db: AsyncSession = Depends(get_db),
-    current_patient_id: str = Depends(get_current_user_id),
+    current_user_id: Optional[str] = Depends(get_optional_current_user_id),
 ):
     """Books doctor appointment and issues an atomic daily Token number."""
-    # Fetch patient name
-    stmt = select(Patient).where(Patient.id == current_patient_id)
-    result = await db.execute(stmt)
-    patient = result.scalar_one_or_none()
-    patient_name = patient.name if patient else "Aravind Krishnan"
+    patient_id = payload.patient_id or current_user_id or "patient_01"
+    patient_name = payload.patient_name
+
+    if not patient_name:
+        stmt = select(Patient).where(Patient.id == patient_id)
+        result = await db.execute(stmt)
+        patient = result.scalar_one_or_none()
+        patient_name = patient.name if patient else "Aravind Krishnan"
+
+    appt_date = payload.appointment_date or datetime.now(timezone.utc).date()
 
     # Generate atomic daily token (e.g. A-14)
-    token_str, seq = await generate_token(db, payload.doctor_id, payload.appointment_date)
+    token_str, seq = await generate_token(db, payload.doctor_id, appt_date)
 
     appt_id = f"APT-{uuid.uuid4().int % 90000 + 10000}"
     patients_ahead = max(0, seq - 1)
@@ -66,7 +93,7 @@ async def book_appointment(
 
     appt = Appointment(
         id=appt_id,
-        patient_id=current_patient_id,
+        patient_id=patient_id,
         patient_name=patient_name,
         doctor_id=payload.doctor_id,
         doctor_name=payload.doctor_name,
@@ -74,7 +101,7 @@ async def book_appointment(
         department=payload.department,
         hospital_id=payload.hospital_id,
         hospital_name=payload.hospital_name,
-        appointment_date=payload.appointment_date,
+        appointment_date=appt_date,
         time_slot=payload.time_slot,
         status="scheduled",
         token_number=token_str,

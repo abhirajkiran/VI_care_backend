@@ -62,3 +62,13 @@ async def get_current_user_id(token: Optional[str] = Depends(oauth2_scheme)) -> 
             detail="Could not validate credentials",
             headers={"WWW-Authenticate": "Bearer"},
         )
+
+
+async def get_optional_current_user_id(token: Optional[str] = Depends(oauth2_scheme)) -> Optional[str]:
+    if not token:
+        return None
+    try:
+        payload = jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
+        return payload.get("sub")
+    except JWTError:
+        return None
