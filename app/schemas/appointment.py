@@ -53,7 +53,7 @@ class AppointmentResponse(BaseModel):
     department: str
     hospital_id: str = Field(alias="hospitalId")
     hospital_name: str = Field(alias="hospitalName")
-    appointment_date: date = Field(alias="appointmentDate")
+    appointment_date: Optional[Any] = Field(default=None, alias="appointmentDate")
     date: Optional[str] = None
     time_slot: str = Field(alias="timeSlot")
     time: Optional[str] = None

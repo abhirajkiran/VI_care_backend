@@ -25,7 +25,7 @@ class Appointment(Base, TimestampMixin):
     patients_ahead = Column(Integer, default=0)
     estimated_wait_minutes = Column(Integer, default=15)
     room_number = Column(String(50), default="OPD 101")
-    booking_date = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+    booking_date = Column(DateTime, default=datetime.utcnow)
     notes = Column(Text, nullable=True)
     is_emergency = Column(Boolean, default=False)
     emergency_reason = Column(String(255), nullable=True)
