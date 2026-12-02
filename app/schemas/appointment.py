@@ -134,10 +134,21 @@ class CancelAppointmentRequest(BaseModel):
 
 
 class RescheduleAppointmentRequest(BaseModel):
-    date: date
+    date: dt.date
     time_slot: str = Field(alias="timeSlot")
 
     model_config = ConfigDict(populate_by_name=True)
+
+    @model_validator(mode="before")
+    @classmethod
+    def parse_iso_date(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            d = dict(data)
+            v = d.get("date")
+            if isinstance(v, str) and "T" in v:
+                d["date"] = v.split("T")[0]
+            return d
+        return data
 
 
 class CheckInRequest(BaseModel):
