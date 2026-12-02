@@ -1,19 +1,21 @@
-from datetime import date, datetime
+import datetime as dt
+from datetime import datetime
 from typing import Any, Optional
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class AppointmentCreate(BaseModel):
     doctor_id: str = Field(alias="doctorId")
-    doctor_name: str = Field(alias="doctorName")
-    doctor_specialization: str = Field(alias="doctorSpecialization")
-    department: str
+    doctor_name: Optional[str] = Field(default=None, alias="doctorName")
+    doctor_specialization: Optional[str] = Field(default=None, alias="doctorSpecialization")
+    department: Optional[str] = None
     hospital_id: str = Field(alias="hospitalId")
-    hospital_name: str = Field(alias="hospitalName")
-    appointment_date: Optional[date] = Field(default=None, alias="appointmentDate")
+    hospital_name: Optional[str] = Field(default=None, alias="hospitalName")
+    appointment_date: Optional[dt.date] = Field(default=None, alias="appointmentDate")
     date: Optional[Any] = None
-    time_slot: str = Field(alias="timeSlot")
-    room_number: Optional[str] = Field(default="OPD 101", alias="roomNumber")
+    time_slot: Optional[str] = Field(default=None, alias="timeSlot")
+    time: Optional[str] = None
+    room_number: Optional[str] = Field(default=None, alias="roomNumber")
     notes: Optional[str] = None
     reason: Optional[str] = None
     patient_id: Optional[str] = Field(default=None, alias="patientId")
@@ -34,6 +36,10 @@ class AppointmentCreate(BaseModel):
                         data["appointmentDate"] = d_val.split("T")[0]
                     else:
                         data["appointmentDate"] = d_val
+            # Resolve time vs timeSlot
+            if not data.get("timeSlot") and not data.get("time_slot"):
+                if data.get("time"):
+                    data["timeSlot"] = data["time"]
             # Notes vs reason
             if not data.get("notes") and data.get("reason"):
                 data["notes"] = data.get("reason")

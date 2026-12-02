@@ -8,6 +8,8 @@ from app.core.database import get_db
 from app.core.security import get_optional_current_user_id, resolve_patient_id
 from app.models.admin import AuditLog
 from app.models.appointment import Appointment
+from app.models.doctor import Doctor
+from app.models.hospital import Hospital
 from app.models.notification import Notification
 from app.models.patient import Patient
 from app.models.user import User
@@ -116,6 +118,18 @@ async def book_appointment(
     patient_name = payload.patient_name or patient.name
     appt_date = payload.appointment_date or datetime.now(timezone.utc).date()
 
+    doc_res = await db.execute(select(Doctor).where(Doctor.id == payload.doctor_id))
+    doc = doc_res.scalar_one_or_none()
+    hosp_res = await db.execute(select(Hospital).where(Hospital.id == payload.hospital_id))
+    hosp = hosp_res.scalar_one_or_none()
+
+    doctor_name = payload.doctor_name or (doc.name if doc else "Attending Physician")
+    doctor_spec = payload.doctor_specialization or (doc.specialization if doc else "Specialist")
+    dept_name = payload.department or (doc.department if doc else "General Medicine")
+    hospital_name = payload.hospital_name or (hosp.name if hosp else "ViCare Hospital")
+    time_slot = payload.time_slot or "10:00 AM"
+    room_num = payload.room_number or (doc.hospital_location if doc else "OPD 101")
+
     token_str, seq = await generate_token(db, payload.doctor_id, appt_date)
     appt_id = f"APT-{uuid.uuid4().int % 90000 + 10000}"
     patients_ahead = max(0, seq - 1)
@@ -126,19 +140,19 @@ async def book_appointment(
         patient_id=patient_id,
         patient_name=patient_name,
         doctor_id=payload.doctor_id,
-        doctor_name=payload.doctor_name,
-        doctor_specialization=payload.doctor_specialization,
-        department=payload.department,
+        doctor_name=doctor_name,
+        doctor_specialization=doctor_spec,
+        department=dept_name,
         hospital_id=payload.hospital_id,
-        hospital_name=payload.hospital_name,
+        hospital_name=hospital_name,
         appointment_date=appt_date,
-        time_slot=payload.time_slot,
+        time_slot=time_slot,
         status="scheduled",
         token_number=token_str,
         now_serving_token="A-01",
         patients_ahead=patients_ahead,
         estimated_wait_minutes=est_wait,
-        room_number=payload.room_number or "OPD 101",
+        room_number=room_num,
         booking_date=datetime.now(timezone.utc).replace(tzinfo=None),
         notes=payload.notes,
     )
@@ -149,7 +163,7 @@ async def book_appointment(
             patient_id=patient_id,
             hospital_id=payload.hospital_id,
             title="Appointment Confirmed",
-            body=f"Booking confirmed with {payload.doctor_name} at {payload.hospital_name} on {appt_date} ({payload.time_slot}). Token #{token_str}.",
+            body=f"Booking confirmed with {doctor_name} at {hospital_name} on {appt_date} ({time_slot}). Token #{token_str}.",
             is_read=False,
             category="appointment",
             priority="Info",
@@ -166,7 +180,7 @@ async def book_appointment(
             record_id=appt_id,
             user_name=patient_name,
             user_role="Patient",
-            details=f"Booked consultation with {payload.doctor_name} (Token #{token_str})",
+            details=f"Booked consultation with {doctor_name} (Token #{token_str})",
         )
     )
     await db.commit()

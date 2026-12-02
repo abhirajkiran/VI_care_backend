@@ -13,6 +13,20 @@ class FamilyMemberBase(BaseModel):
 
     model_config = ConfigDict(populate_by_name=True, from_attributes=True)
 
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_family_fields(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            d = dict(data)
+            if not d.get("relation") and d.get("relationship"):
+                d["relation"] = d["relationship"]
+            if d.get("age") is not None and not isinstance(d["age"], str):
+                d["age"] = str(d["age"])
+            if not d.get("age") and d.get("dateOfBirth"):
+                d["age"] = str(d["dateOfBirth"])
+            return d
+        return data
+
 
 class FamilyMemberCreate(FamilyMemberBase):
     pass

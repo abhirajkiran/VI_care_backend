@@ -105,20 +105,26 @@ async def get_patient_queue_position(
 
     est_wait = max(0, (appt.patients_ahead * 10) + (sess.delay_minutes or 0))
 
+    now_serv = appt.now_serving_token or "A-01"
     return {
         "success": True,
         "appointmentId": appt.id,
         "tokenId": appt.id,
         "tokenNumber": appt.token_number,
-        "nowServingToken": appt.now_serving_token or "A-01",
+        "myToken": appt.token_number,
+        "nowServingToken": now_serv,
+        "currentServing": now_serv,
         "patientsAhead": max(0, appt.patients_ahead),
         "estimatedWaitMinutes": est_wait,
+        "rollingAvgMinutes": 10,
         "status": appt.status,
         "roomNumber": appt.room_number or "OPD 101",
         "doctorName": appt.doctor_name,
         "isDoctorPaused": bool(sess.is_paused),
+        "isPaused": bool(sess.is_paused),
         "pauseReason": sess.pause_reason,
         "doctorDelayMinutes": sess.delay_minutes or 0,
+        "delayMinutes": sess.delay_minutes or 0,
         "isOnEmergencyLeave": is_emergency_leave,
         "emergencyNotes": getattr(doc, "emergency_leave_reason", None) if doc else None,
         "appointmentDate": appt.appointment_date.isoformat() if appt.appointment_date else None,

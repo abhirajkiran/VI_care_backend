@@ -97,9 +97,13 @@ async def update_my_profile(
             setattr(patient, field, val)
 
     await db.commit()
-    await db.refresh(patient)
-    return PatientResponse.model_validate(patient)
-
+    res = await db.execute(
+        select(Patient)
+        .options(selectinload(Patient.family_members))
+        .where(Patient.id == patient_id)
+    )
+    updated = res.scalar_one_or_none() or patient
+    return PatientResponse.model_validate(updated)
 
 @router.get("/family", response_model=List[FamilyMemberResponse])
 async def get_family_members(
@@ -228,8 +232,13 @@ async def create_patient(
         )
     )
     await db.commit()
-    await db.refresh(patient)
-    return PatientResponse.model_validate(patient)
+    res = await db.execute(
+        select(Patient)
+        .options(selectinload(Patient.family_members))
+        .where(Patient.id == pat_id)
+    )
+    created = res.scalar_one_or_none() or patient
+    return PatientResponse.model_validate(created)
 
 
 @router.patch("/{patient_id}", response_model=PatientResponse)
@@ -265,10 +274,15 @@ async def update_patient(
         if hasattr(patient, target) and v is not None:
             setattr(patient, target, v)
 
+    target_id = patient.id
     await db.commit()
-    await db.refresh(patient)
-    return PatientResponse.model_validate(patient)
-
+    res = await db.execute(
+        select(Patient)
+        .options(selectinload(Patient.family_members))
+        .where(Patient.id == target_id)
+    )
+    updated = res.scalar_one_or_none() or patient
+    return PatientResponse.model_validate(updated)
 
 @router.delete("/{patient_id}")
 async def delete_patient(
