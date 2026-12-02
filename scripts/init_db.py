@@ -1,13 +1,14 @@
 import asyncio
-from app.core.database import async_engine, Base
-from app.models import Hospital, HospitalService, Doctor, Patient, FamilyMember, Appointment, Notification
+import sys
+from app.services.bootstrap import ensure_schema_and_auth_accounts
 
-async def init_tables():
-    print(f"Connecting to database via async engine...")
-    async with async_engine.begin() as conn:
-        print("Creating all tables in database...")
-        await conn.run_sync(Base.metadata.create_all)
-        print("✅ All tables created successfully in Supabase!")
+
+async def main():
+    clean = "--clean" in sys.argv
+    print(f"Initializing PostgreSQL schema (clean_demo_data={clean})...")
+    await ensure_schema_and_auth_accounts(clean_demo_data=clean)
+    print("Database schema and role login accounts initialized cleanly (zero demo data).")
+
 
 if __name__ == "__main__":
-    asyncio.run(init_tables())
+    asyncio.run(main())

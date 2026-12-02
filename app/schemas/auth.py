@@ -18,13 +18,13 @@ class SendOtpRequest(BaseModel):
 class SendOtpResponse(BaseModel):
     success: bool = True
     message: str = "OTP sent successfully"
-    otp_demo: Optional[str] = None
 
 
 class VerifyOtpRequest(BaseModel):
     phone: Optional[str] = None
     phoneOrEmail: Optional[str] = None
     otp: str = Field(..., description="6-digit verification OTP")
+    name: Optional[str] = None
 
     @model_validator(mode="after")
     def validate_identifier(self):
@@ -38,7 +38,25 @@ class VerifyOtpRequest(BaseModel):
 class LoginRequest(BaseModel):
     identifier: str
     password: str
+    role: Optional[str] = None
+
+
+class RegisterRequest(BaseModel):
+    name: str
+    email: Optional[str] = None
+    loginId: Optional[str] = None
+    password: str
+    phone: Optional[str] = ""
     role: Optional[str] = "patient"
+
+
+class ChangePasswordRequest(BaseModel):
+    current_password: Optional[str] = Field(default=None, alias="currentPassword")
+    new_password: str = Field(..., min_length=6, alias="newPassword")
+
+
+class ForgotPasswordRequest(BaseModel):
+    email: str
 
 
 class TokenResponse(BaseModel):
@@ -47,8 +65,8 @@ class TokenResponse(BaseModel):
     refresh_token: str
     token_type: str = "bearer"
     is_new_user: bool = False
-    patient_id: str
-    uhid: str
+    patient_id: str = ""
+    uhid: str = ""
     user: Optional[Dict[str, Any]] = None
 
 

@@ -24,6 +24,10 @@ class Doctor(Base, TimestampMixin):
     review_count = Column(Integer, default=0)
     photo_url = Column(String(500), nullable=True)
     next_available_slot = Column(String(100), default="Today • 10:00 AM")
+    email = Column(String(150), nullable=True)
+    phone = Column(String(50), nullable=True)
+    is_available_today = Column(Boolean, default=True)
+    emergency_leave_reason = Column(String(255), nullable=True)
     is_active = Column(Boolean, default=True)
 
     # Relationships

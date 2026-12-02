@@ -1,10 +1,14 @@
 import uuid
-from typing import List, Optional
+from datetime import date, timedelta
+from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import get_db
+from app.core.security import get_password_hash
+from app.models.admin import AuditLog, Department
 from app.models.hospital import Hospital, HospitalService
+from app.models.user import User
 from app.schemas.hospital import (
     HospitalListResponse,
     HospitalResponse,
@@ -17,7 +21,7 @@ router = APIRouter()
 
 @router.get("", response_model=List[HospitalResponse])
 async def get_hospitals(db: AsyncSession = Depends(get_db)):
-    """Returns all hospitals in the network (for Web Portal & directory)."""
+    """Returns all hospitals in the network from PostgreSQL."""
     stmt = select(Hospital).order_by(Hospital.name)
     result = await db.execute(stmt)
     hospitals = result.scalars().all()
@@ -26,23 +30,22 @@ async def get_hospitals(db: AsyncSession = Depends(get_db)):
 
 @router.get("/active", response_model=HospitalResponse)
 async def get_active_hospital(db: AsyncSession = Depends(get_db)):
-    """Returns currently active hospital tenant for Web Admin portal."""
+    """Returns currently active hospital tenant from PostgreSQL."""
     stmt = select(Hospital).where(Hospital.is_active == True).limit(1)
     result = await db.execute(stmt)
     hospital = result.scalar_one_or_none()
     if not hospital:
-        # Fallback to any hospital
         stmt = select(Hospital).limit(1)
         result = await db.execute(stmt)
         hospital = result.scalar_one_or_none()
     if not hospital:
-        raise HTTPException(status_code=404, detail="No hospital found")
+        raise HTTPException(status_code=404, detail="No hospital registered yet. Super Admin can create one.")
     return HospitalResponse.model_validate(hospital)
 
 
 @router.post("/switch/{hospital_id}")
 async def switch_active_hospital(hospital_id: str, db: AsyncSession = Depends(get_db)):
-    """Switches active hospital session in Web Portal."""
+    """Switches active hospital session."""
     stmt = select(Hospital).where(Hospital.id == hospital_id)
     result = await db.execute(stmt)
     hospital = result.scalar_one_or_none()
@@ -57,44 +60,142 @@ async def switch_active_hospital(hospital_id: str, db: AsyncSession = Depends(ge
 
 @router.post("/{hospital_id}/toggle-status")
 async def toggle_hospital_status(hospital_id: str, db: AsyncSession = Depends(get_db)):
-    """Toggles active/inactive status of a hospital."""
+    """Toggles active/suspended status of a hospital in PostgreSQL."""
     stmt = select(Hospital).where(Hospital.id == hospital_id)
     result = await db.execute(stmt)
     hospital = result.scalar_one_or_none()
     if not hospital:
         raise HTTPException(status_code=404, detail="Hospital not found")
     hospital.is_active = not hospital.is_active
+    hospital.status = "Active" if hospital.is_active else "Suspended"
     await db.commit()
     await db.refresh(hospital)
-    return {"id": hospital.id, "isActive": hospital.is_active}
+    return {"id": hospital.id, "isActive": hospital.is_active, "status": hospital.status}
 
 
 @router.post("", response_model=HospitalResponse)
 async def create_hospital(
-    payload: dict,
+    payload: Dict[str, Any],
     db: AsyncSession = Depends(get_db),
 ):
-    """Super Admin console: Registers a new hospital tenant."""
+    """Super Admin console: Registers a new hospital tenant and optional Admin login in PostgreSQL."""
     hosp_id = payload.get("id") or f"hosp_{uuid.uuid4().hex[:6]}"
+    name = (payload.get("name") or "").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="Hospital name is required")
+
+    slug = (payload.get("slug") or name.lower().replace(" ", "-")).strip()
+    plan = payload.get("subscriptionPlan") or (payload.get("subscription") or {}).get("plan") or "Growth"
+    today = date.today()
+    sub_obj = payload.get("subscription") or {
+        "plan": plan,
+        "status": "Active",
+        "startDate": today.isoformat(),
+        "validUntil": (today + timedelta(days=365)).isoformat(),
+        "maxDoctors": 60 if plan == "Enterprise" else (30 if plan == "Growth" else 10),
+        "maxStaff": 200 if plan == "Enterprise" else (80 if plan == "Growth" else 25),
+    }
+
+    departments = payload.get("departments") or ["General Medicine", "Cardiology"]
+    wh_cfg = payload.get("workingHoursConfig") or {
+        "weekdays": "08:00 AM - 08:00 PM",
+        "weekends": "09:00 AM - 05:00 PM",
+        "emergency": "24/7 Trauma & Emergency",
+    }
+
     hospital = Hospital(
         id=hosp_id,
-        name=payload.get("name", "New Hospital Branch"),
-        address=payload.get("address", "Hospital Address"),
-        city=payload.get("city", "Kochi"),
+        slug=slug,
+        name=name,
+        legal_name=payload.get("legalName") or f"{name} Healthcare",
+        tagline=payload.get("tagline") or "",
+        address=payload.get("address", ""),
+        city=payload.get("city", ""),
+        state=payload.get("state", ""),
+        country=payload.get("country", "India"),
+        pincode=payload.get("pincode", ""),
         latitude=float(payload.get("latitude") or 9.9816),
         longitude=float(payload.get("longitude") or 76.2999),
-        phone=payload.get("phone", "+91 484 200 0000"),
-        emergency_phone=payload.get("emergencyPhone") or payload.get("emergency_phone") or "+91 484 200 1111",
-        email=payload.get("email", "contact@hospital.org"),
-        about=payload.get("tagline") or payload.get("about", "Multi-specialty healthcare center."),
-        departments=payload.get("departments", ["Cardiology", "General Medicine"]),
-        branches=[payload.get("name", "Main Branch")],
-        department_count=len(payload.get("departments", ["Cardiology", "General Medicine"])),
-        rating=4.8,
-        review_count=120,
+        phone=payload.get("phone", ""),
+        emergency_phone=payload.get("emergencyPhone") or payload.get("emergency_phone") or payload.get("phone", ""),
+        email=payload.get("email", ""),
+        website=payload.get("website"),
+        gstin=payload.get("gstin"),
+        pan=payload.get("pan"),
+        registration_number=payload.get("registrationNumber"),
+        about=payload.get("tagline") or payload.get("about", ""),
+        departments=departments,
+        branches=[f"{name} Main Branch"],
+        branches_config=[
+            {
+                "id": f"BR-{uuid.uuid4().hex[:4].upper()}",
+                "hospitalId": hosp_id,
+                "name": f"{name} Main Branch",
+                "code": "MAIN-01",
+                "address": payload.get("address", ""),
+                "city": payload.get("city", ""),
+                "state": payload.get("state", ""),
+                "pincode": payload.get("pincode", ""),
+                "phone": payload.get("phone", ""),
+                "emergencyPhone": payload.get("emergencyPhone") or payload.get("phone", ""),
+                "isMainBranch": True,
+            }
+        ],
+        working_hours_config=wh_cfg,
+        subscription=sub_obj,
+        status="Active",
+        department_count=len(departments),
+        rating=0.0,
+        review_count=0,
         is_active=True,
     )
     db.add(hospital)
+
+    # Create department rows in PostgreSQL for each listed specialty
+    for d_name in departments:
+        db.add(
+            Department(
+                id=f"dept_{uuid.uuid4().hex[:6]}",
+                hospital_id=hosp_id,
+                name=d_name,
+                code=d_name[:4].upper(),
+                description=f"{d_name} department",
+            )
+        )
+
+    # Create initial Hospital Admin login user if supplied
+    admin_email = (payload.get("initialAdminEmail") or "").strip().lower()
+    admin_name = (payload.get("initialAdminName") or "Hospital Admin").strip()
+    admin_pwd = payload.get("initialAdminPassword") or "Admin@123"
+    if admin_email:
+        existing_u = (await db.execute(select(User).where(User.email.ilike(admin_email)))).scalar_one_or_none()
+        if not existing_u:
+            db.add(
+                User(
+                    id=f"usr_{uuid.uuid4().hex[:8]}",
+                    email=admin_email,
+                    login_id=admin_email,
+                    phone=payload.get("initialAdminPhone"),
+                    name=admin_name,
+                    password_hash=get_password_hash(admin_pwd),
+                    role="Hospital Admin",
+                    hospital_id=hosp_id,
+                    status="Active",
+                )
+            )
+
+    db.add(
+        AuditLog(
+            id=f"AUD-{uuid.uuid4().hex[:8].upper()}",
+            hospital_id=hosp_id,
+            action="Created",
+            module="Hospitals",
+            record_id=hosp_id,
+            user_name="Super Admin",
+            user_role="Super Admin",
+            details=f"Onboarded hospital tenant {name}",
+        )
+    )
     await db.commit()
     await db.refresh(hospital)
     return HospitalResponse.model_validate(hospital)
@@ -103,19 +204,35 @@ async def create_hospital(
 @router.patch("/{hospital_id}", response_model=HospitalResponse)
 async def update_hospital(
     hospital_id: str,
-    payload: dict,
+    payload: Dict[str, Any],
     db: AsyncSession = Depends(get_db),
 ):
-    """Super Admin console: Updates hospital branch details."""
+    """Updates hospital branch details, working hours, or branding in PostgreSQL."""
     stmt = select(Hospital).where(Hospital.id == hospital_id)
     result = await db.execute(stmt)
     hospital = result.scalar_one_or_none()
     if not hospital:
         raise HTTPException(status_code=404, detail="Hospital not found")
 
+    field_map = {
+        "legalName": "legal_name",
+        "logoUrl": "logo_url",
+        "emergencyPhone": "emergency_phone",
+        "registrationNumber": "registration_number",
+        "workingHours": "working_hours",
+        "workingHoursConfig": "working_hours_config",
+        "branchesConfig": "branches_config",
+        "isActive": "is_active",
+        "isOpenNow": "is_open_now",
+    }
+
     for k, v in payload.items():
-        if hasattr(hospital, k) and v is not None:
-            setattr(hospital, k, v)
+        target = field_map.get(k, k)
+        if target == "branches" and isinstance(v, list) and v and isinstance(v[0], dict):
+            hospital.branches_config = v
+            hospital.branches = [b.get("name", "") for b in v if isinstance(b, dict)]
+        elif hasattr(hospital, target) and v is not None:
+            setattr(hospital, target, v)
 
     await db.commit()
     await db.refresh(hospital)
@@ -130,12 +247,11 @@ async def get_nearby_hospitals(
     query: Optional[str] = Query(None),
     db: AsyncSession = Depends(get_db),
 ):
-    """Returns nearby hospitals sorted by distance with optional radius and name filtering."""
+    """Returns nearby active hospitals from PostgreSQL sorted by distance."""
     stmt = select(Hospital).where(Hospital.is_active == True)
     result = await db.execute(stmt)
     hospitals = result.scalars().all()
 
-    # Default to user coordinates or hospital 01 location (Kochi: 9.9816, 76.2999)
     user_lat = latitude if latitude is not None else 9.9816
     user_lon = longitude if longitude is not None else 76.2999
 
@@ -158,18 +274,13 @@ async def get_nearby_hospitals(
         resp.distance_km = dist
         hospital_list.append(resp)
 
-    # Sort by distance
     hospital_list.sort(key=lambda x: x.distance_km)
-
-    return HospitalListResponse(
-        hospitals=hospital_list,
-        total=len(hospital_list),
-    )
+    return HospitalListResponse(hospitals=hospital_list, total=len(hospital_list))
 
 
 @router.get("/{hospital_id}", response_model=HospitalResponse)
 async def get_hospital_by_id(hospital_id: str, db: AsyncSession = Depends(get_db)):
-    """Returns detailed hospital information."""
+    """Returns detailed hospital information from PostgreSQL."""
     stmt = select(Hospital).where(Hospital.id == hospital_id)
     result = await db.execute(stmt)
     hospital = result.scalar_one_or_none()
@@ -180,7 +291,7 @@ async def get_hospital_by_id(hospital_id: str, db: AsyncSession = Depends(get_db
 
 @router.get("/{hospital_id}/departments", response_model=List[str])
 async def get_hospital_departments(hospital_id: str, db: AsyncSession = Depends(get_db)):
-    """Returns list of active departments for a hospital."""
+    """Returns active department names for a hospital."""
     stmt = select(Hospital.departments).where(Hospital.id == hospital_id)
     result = await db.execute(stmt)
     depts = result.scalar_one_or_none()
@@ -189,8 +300,30 @@ async def get_hospital_departments(hospital_id: str, db: AsyncSession = Depends(
 
 @router.get("/{hospital_id}/services", response_model=List[HospitalServiceResponse])
 async def get_hospital_services(hospital_id: str, db: AsyncSession = Depends(get_db)):
-    """Returns medical and diagnostic services for a hospital."""
+    """Returns medical and diagnostic services for a hospital from PostgreSQL."""
     stmt = select(HospitalService).where(HospitalService.hospital_id == hospital_id)
     result = await db.execute(stmt)
     services = result.scalars().all()
     return [HospitalServiceResponse.model_validate(s) for s in services]
+
+
+@router.post("/{hospital_id}/services", response_model=HospitalServiceResponse)
+async def create_hospital_service(
+    hospital_id: str,
+    payload: Dict[str, Any],
+    db: AsyncSession = Depends(get_db),
+):
+    """Adds a medical/diagnostic service for a hospital in PostgreSQL."""
+    svc = HospitalService(
+        id=payload.get("id") or f"svc_{uuid.uuid4().hex[:6]}",
+        hospital_id=hospital_id,
+        name=payload.get("name", "Medical Service"),
+        description=payload.get("description", ""),
+        category=payload.get("category", "General"),
+        price=float(payload["price"]) if payload.get("price") is not None else None,
+        is_available=bool(payload.get("isAvailable", True)),
+    )
+    db.add(svc)
+    await db.commit()
+    await db.refresh(svc)
+    return HospitalServiceResponse.model_validate(svc)

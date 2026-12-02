@@ -16,6 +16,11 @@ logger = logging.getLogger("uvicorn.error")
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Startup & Shutdown lifecycle hook."""
+    try:
+        from app.services.bootstrap import ensure_schema_and_auth_accounts
+        await ensure_schema_and_auth_accounts(clean_demo_data=False)
+    except Exception as exc:
+        logger.warning(f"Startup DB bootstrap skipped/deferred: {exc}")
     yield
     try:
         await close_redis_client()

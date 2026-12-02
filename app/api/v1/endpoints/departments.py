@@ -1,87 +1,30 @@
-from typing import List, Optional
-from fastapi import APIRouter, Depends, Query
+import uuid
+from typing import Any, Dict, List, Optional
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import get_db
+from app.models.admin import AuditLog, Department
 from app.models.hospital import Hospital
 from app.schemas.department import DepartmentResponse
 
 router = APIRouter()
 
-STANDARD_DEPARTMENTS = [
-    {
-        "id": "dept_cardio",
-        "name": "Cardiology",
-        "code": "CARD",
-        "head_doctor": "Dr. Sreelatha Menon",
-        "doctors_count": 6,
-        "staff_count": 18,
-        "total_beds": 45,
-        "available_beds": 12,
-        "active_appointments": 14,
-        "description": "Comprehensive cardiac diagnostics, cath lab, and cardiovascular intensive care.",
-    },
-    {
-        "id": "dept_neuro",
-        "name": "Neurology",
-        "code": "NEUR",
-        "head_doctor": "Dr. Anand Rajan",
-        "doctors_count": 5,
-        "staff_count": 15,
-        "total_beds": 35,
-        "available_beds": 8,
-        "active_appointments": 10,
-        "description": "Advanced stroke management, neuro-trauma, and neurophysiology.",
-    },
-    {
-        "id": "dept_ortho",
-        "name": "Orthopedics",
-        "code": "ORTH",
-        "head_doctor": "Dr. George Mathew",
-        "doctors_count": 7,
-        "staff_count": 20,
-        "total_beds": 50,
-        "available_beds": 15,
-        "active_appointments": 18,
-        "description": "Robotic joint replacement, spine surgery, and musculoskeletal rehabilitation.",
-    },
-    {
-        "id": "dept_pedia",
-        "name": "Pediatrics",
-        "code": "PED",
-        "head_doctor": "Dr. Deepa Pillai",
-        "doctors_count": 6,
-        "staff_count": 22,
-        "total_beds": 40,
-        "available_beds": 10,
-        "active_appointments": 12,
-        "description": "Neonatal intensive care (NICU), pediatric critical care, and developmental wellness.",
-    },
-    {
-        "id": "dept_genmed",
-        "name": "General Medicine",
-        "code": "GENM",
-        "head_doctor": "Dr. Thomas Joseph",
-        "doctors_count": 8,
-        "staff_count": 24,
-        "total_beds": 60,
-        "available_beds": 18,
-        "active_appointments": 25,
-        "description": "Adult primary care, fever clinic, internal medicine, and chronic disease management.",
-    },
-    {
-        "id": "dept_onco",
-        "name": "Oncology",
-        "code": "ONC",
-        "head_doctor": "Dr. K. N. Haridas",
-        "doctors_count": 4,
-        "staff_count": 14,
-        "total_beds": 30,
-        "available_beds": 6,
-        "active_appointments": 8,
-        "description": "Medical, surgical, and radiation oncology with day-care chemotherapy suites.",
-    },
-]
+
+def _to_response(d: Department) -> DepartmentResponse:
+    return DepartmentResponse(
+        id=d.id,
+        hospitalId=d.hospital_id,
+        name=d.name,
+        code=d.code,
+        headDoctor=d.head_doctor or "",
+        doctorsCount=d.doctors_count or 0,
+        staffCount=d.staff_count or 0,
+        totalBeds=0,
+        availableBeds=0,
+        activeAppointments=d.active_appointments or 0,
+        description=d.description or "",
+    )
 
 
 @router.get("", response_model=List[DepartmentResponse])
@@ -89,39 +32,93 @@ async def get_departments(
     hospitalId: Optional[str] = Query(None),
     db: AsyncSession = Depends(get_db),
 ):
-    """Returns all medical departments (for Web Portal staff management and filtering)."""
+    """Returns medical departments from PostgreSQL filtered optionally by hospitalId."""
+    stmt = select(Department).where(Department.is_active == True).order_by(Department.name)
     if hospitalId:
-        stmt = select(Hospital).where(Hospital.id == hospitalId)
-        result = await db.execute(stmt)
-        hosp = result.scalar_one_or_none()
-        if hosp and hosp.departments:
-            # Map hospital-specific departments
-            mapped = []
-            for d_name in hosp.departments:
-                matched = next(
-                    (s for s in STANDARD_DEPARTMENTS if s["name"].lower() == d_name.lower()),
-                    None,
-                )
-                if matched:
-                    item = dict(matched)
-                    item["hospital_id"] = hospitalId
-                    mapped.append(DepartmentResponse(**item))
-                else:
-                    mapped.append(
-                        DepartmentResponse(
-                            id=f"dept_{d_name.lower().replace(' ', '_')}",
-                            hospital_id=hospitalId,
-                            name=d_name,
-                            code=d_name[:4].upper(),
-                            description=f"{d_name} medical department",
-                        )
-                    )
-            return mapped
+        stmt = stmt.where(Department.hospital_id == hospitalId)
 
-    return [DepartmentResponse(**d) for d in STANDARD_DEPARTMENTS]
+    result = await db.execute(stmt)
+    depts = result.scalars().all()
+    return [_to_response(d) for d in depts]
+
+
+@router.post("", response_model=DepartmentResponse)
+async def create_department(
+    payload: Dict[str, Any],
+    db: AsyncSession = Depends(get_db),
+):
+    """Creates a new department in PostgreSQL and registers it on the hospital."""
+    name = (payload.get("name") or "").strip()
+    code = (payload.get("code") or name[:4]).strip().upper()
+    if not name:
+        raise HTTPException(status_code=400, detail="Department name is required")
+
+    hosp_id = payload.get("hospitalId") or payload.get("hospital_id")
+    dept = Department(
+        id=payload.get("id") or f"dept_{uuid.uuid4().hex[:8]}",
+        hospital_id=hosp_id,
+        name=name,
+        code=code,
+        head_doctor=payload.get("headDoctor") or payload.get("head_doctor") or "",
+        description=payload.get("description") or "",
+        doctors_count=int(payload.get("doctorsCount") or 0),
+        staff_count=int(payload.get("staffCount") or 0),
+        active_appointments=int(payload.get("activeAppointments") or 0),
+        is_active=True,
+    )
+    db.add(dept)
+
+    if hosp_id:
+        h_res = await db.execute(select(Hospital).where(Hospital.id == hosp_id))
+        hosp = h_res.scalar_one_or_none()
+        if hosp:
+            existing_depts = list(hosp.departments or [])
+            if name not in existing_depts:
+                existing_depts.append(name)
+                hosp.departments = existing_depts
+                hosp.department_count = len(existing_depts)
+
+    db.add(
+        AuditLog(
+            id=f"AUD-{uuid.uuid4().hex[:8].upper()}",
+            hospital_id=hosp_id,
+            action="Created",
+            module="Departments",
+            record_id=dept.id,
+            user_name="Hospital Admin",
+            user_role="Hospital Admin",
+            details=f"Created department {dept.name} ({dept.code})",
+        )
+    )
+    await db.commit()
+    await db.refresh(dept)
+    return _to_response(dept)
+
+
+@router.delete("/{department_id}")
+async def delete_department(
+    department_id: str,
+    db: AsyncSession = Depends(get_db),
+):
+    """Deletes a department from PostgreSQL."""
+    res = await db.execute(select(Department).where(Department.id == department_id))
+    dept = res.scalar_one_or_none()
+    if not dept:
+        raise HTTPException(status_code=404, detail="Department not found")
+    await db.delete(dept)
+    await db.commit()
+    return {"success": True, "message": f"Department {department_id} deleted"}
 
 
 @router.get("/names", response_model=List[str])
-async def get_department_names():
-    """Returns simple list of department names for mobile app dropdowns."""
-    return ["All"] + [d["name"] for d in STANDARD_DEPARTMENTS]
+async def get_department_names(
+    hospitalId: Optional[str] = Query(None),
+    db: AsyncSession = Depends(get_db),
+):
+    """Returns distinct department names stored in PostgreSQL."""
+    stmt = select(Department.name).where(Department.is_active == True).order_by(Department.name)
+    if hospitalId:
+        stmt = stmt.where(Department.hospital_id == hospitalId)
+    res = await db.execute(stmt)
+    names = list(dict.fromkeys([r for r in res.scalars().all() if r]))
+    return ["All"] + names

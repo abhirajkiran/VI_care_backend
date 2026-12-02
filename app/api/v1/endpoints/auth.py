@@ -1,13 +1,23 @@
 import uuid
-from datetime import date
-from typing import Any, Dict
-from fastapi import APIRouter, Depends, HTTPException, status
+from datetime import date, datetime
+from typing import Any, Dict, Optional
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import get_db
-from app.core.security import create_access_token, create_refresh_token
+from app.core.security import (
+    create_access_token,
+    create_refresh_token,
+    get_current_user_id,
+    get_password_hash,
+    verify_password,
+)
+from app.models.admin import AuditLog
 from app.models.patient import Patient
+from app.models.user import User
 from app.schemas.auth import (
+    ChangePasswordRequest,
+    ForgotPasswordRequest,
     LoginRequest,
     RefreshTokenRequest,
     SendOtpRequest,
@@ -20,70 +30,122 @@ from app.services.auth_service import send_sms_otp, verify_sms_otp
 router = APIRouter()
 
 
-def _build_user_dict(patient: Patient) -> Dict[str, Any]:
+def _build_user_response(user: User, patient: Optional[Patient] = None) -> Dict[str, Any]:
     return {
-        "id": patient.id,
-        "name": patient.name or "Aravind Krishnan",
-        "email": patient.email or f"{patient.phone}@vicare.internal",
-        "phone": patient.phone,
-        "role": "patient",
-        "avatarUrl": patient.avatar_url,
-        "uhid": patient.uhid,
-        "bloodGroup": patient.blood_group,
-        "gender": patient.gender,
+        "id": user.id,
+        "name": user.name,
+        "email": user.email or "",
+        "loginId": user.login_id or user.email or user.phone or user.id,
+        "phone": user.phone or "",
+        "role": user.role,
+        "hospitalId": user.hospital_id,
+        "department": user.department,
+        "doctorId": user.doctor_id,
+        "patientId": user.patient_id or (patient.id if patient else None),
+        "uhid": patient.uhid if patient else "",
+        "avatarUrl": patient.avatar_url if patient else None,
+        "bloodGroup": patient.blood_group if patient else None,
+        "gender": patient.gender if patient else None,
+        "status": user.status,
     }
+
+
+async def _log_audit(
+    db: AsyncSession,
+    action: str,
+    module: str,
+    record_id: str,
+    user_name: str,
+    user_role: str,
+    hospital_id: Optional[str],
+    details: str,
+    ip_address: str = "127.0.0.1",
+) -> None:
+    try:
+        entry = AuditLog(
+            id=f"AUD-{uuid.uuid4().hex[:8].upper()}",
+            hospital_id=hospital_id,
+            timestamp=datetime.utcnow(),
+            action=action,
+            module=module,
+            record_id=record_id,
+            ip_address=ip_address,
+            user_name=user_name,
+            user_role=user_role,
+            details=details,
+        )
+        db.add(entry)
+    except Exception:
+        pass
 
 
 @router.post("/send-otp", response_model=SendOtpResponse)
 async def send_otp(payload: SendOtpRequest):
-    """Sends OTP to patient mobile phone."""
+    """Generates and dispatches a time-limited OTP to the supplied identifier."""
     phone = payload.phone
-    otp = await send_sms_otp(phone)
+    await send_sms_otp(phone)
     return SendOtpResponse(
         success=True,
-        message=f"OTP sent to {phone}",
-        otp_demo=otp,
+        message=f"Verification code sent to {phone}",
     )
 
 
 @router.post("/verify-otp", response_model=TokenResponse)
 async def verify_otp(payload: VerifyOtpRequest, db: AsyncSession = Depends(get_db)):
-    """Verifies OTP and issues JWT access and refresh tokens."""
-    phone = payload.phone
+    """Verifies OTP and issues JWT access and refresh tokens for patient users."""
+    phone = payload.phone.strip()
     is_valid = await verify_sms_otp(phone, payload.otp)
     if not is_valid:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid or expired OTP. Use demo OTP 123456.",
+            detail="Invalid or expired verification code.",
         )
 
-    # Check if patient exists
     stmt = select(Patient).where(or_(Patient.phone == phone, Patient.email == phone))
     result = await db.execute(stmt)
     patient = result.scalar_one_or_none()
     is_new_user = False
 
     if not patient:
-        # Create new patient profile
         is_new_user = True
         patient_id = f"pat_{uuid.uuid4().hex[:8]}"
         uhid = f"PT-{uuid.uuid4().int % 90000 + 10000}"
         patient = Patient(
             id=patient_id,
             uhid=uhid,
-            name="Aravind Krishnan",
+            name=(payload.name or "Patient").strip(),
             phone=phone,
-            email=f"{phone}@vicare.internal" if "@" not in phone else phone,
+            email=phone if "@" in phone else f"{uhid.lower()}@vicare.local",
             date_of_birth=date(1995, 1, 1),
-            gender="Male",
-            blood_group="O+",
+            gender="Not Specified",
+            blood_group="Unknown",
         )
         db.add(patient)
-        await db.commit()
-        await db.refresh(patient)
 
-    access_token = create_access_token(patient.id)
-    refresh_token = create_refresh_token(patient.id)
+    user_res = await db.execute(
+        select(User).where(or_(User.patient_id == patient.id, User.phone == phone, User.email == phone))
+    )
+    user = user_res.scalar_one_or_none()
+    if not user:
+        user = User(
+            id=f"usr_{uuid.uuid4().hex[:8]}",
+            email=patient.email,
+            login_id=patient.uhid,
+            phone=patient.phone,
+            name=patient.name,
+            password_hash=get_password_hash(uuid.uuid4().hex),
+            role="patient",
+            patient_id=patient.id,
+            status="Active",
+        )
+        db.add(user)
+
+    await db.commit()
+    await db.refresh(patient)
+    await db.refresh(user)
+
+    access_token = create_access_token(user.id, extra_claims={"role": user.role, "hospitalId": user.hospital_id})
+    refresh_token = create_refresh_token(user.id)
 
     return TokenResponse(
         token=access_token,
@@ -93,32 +155,192 @@ async def verify_otp(payload: VerifyOtpRequest, db: AsyncSession = Depends(get_d
         is_new_user=is_new_user,
         patient_id=patient.id,
         uhid=patient.uhid,
-        user=_build_user_dict(patient),
+        user=_build_user_response(user, patient),
     )
 
 
 @router.post("/register", response_model=TokenResponse)
-async def register_patient(payload: Dict[str, Any], db: AsyncSession = Depends(get_db)):
-    """Registers a new patient with email/phone/password and returns JWT access tokens."""
-    name = (payload.get("name") or "New Patient").strip()
+async def register_user(payload: Dict[str, Any], db: AsyncSession = Depends(get_db)):
+    """Registers a new patient account with Login ID/Email and hashed Password in PostgreSQL."""
+    name = (payload.get("name") or "").strip()
     email = (payload.get("email") or "").strip().lower()
-    phone = (payload.get("phone") or f"+91 {uuid.uuid4().int % 9000000000 + 1000000000}").strip()
+    login_id = (payload.get("loginId") or payload.get("login_id") or email).strip().lower()
+    password = payload.get("password") or ""
+    phone = (payload.get("phone") or "").strip()
+    role = (payload.get("role") or "patient").strip()
 
-    # Check if patient exists
+    if not name:
+        raise HTTPException(status_code=400, detail="Full name is required.")
+    if not email and not login_id:
+        raise HTTPException(status_code=400, detail="Email or Login ID is required.")
+    if len(password) < 6:
+        raise HTTPException(status_code=400, detail="Password must be at least 6 characters.")
+
     conditions = []
     if email:
-        conditions.append(Patient.email == email)
-    if phone:
-        conditions.append(Patient.phone == phone)
+        conditions.append(User.email.ilike(email))
+    if login_id:
+        conditions.append(User.login_id.ilike(login_id))
 
-    patient = None
-    if conditions:
-        stmt = select(Patient).where(or_(*conditions))
-        result = await db.execute(stmt)
-        patient = result.scalar_one_or_none()
+    existing_res = await db.execute(select(User).where(or_(*conditions)))
+    if existing_res.scalar_one_or_none():
+        raise HTTPException(status_code=409, detail="An account with this email or login ID already exists.")
+
+    patient: Optional[Patient] = None
+    if role.lower() == "patient":
+        patient_id = f"pat_{uuid.uuid4().hex[:8]}"
+        uhid = f"PT-{uuid.uuid4().int % 90000 + 10000}"
+        unique_phone = phone if phone else f"+91{uuid.uuid4().int % 9000000000 + 1000000000}"
+        patient = Patient(
+            id=patient_id,
+            uhid=uhid,
+            name=name,
+            phone=unique_phone,
+            email=email or f"{uhid.lower()}@vicare.local",
+            date_of_birth=date(1995, 1, 1),
+            gender="Not Specified",
+            blood_group="Unknown",
+        )
+        db.add(patient)
+
+    user = User(
+        id=f"usr_{uuid.uuid4().hex[:8]}",
+        email=email or None,
+        login_id=login_id or email,
+        phone=phone or None,
+        name=name,
+        password_hash=get_password_hash(password),
+        role=role,
+        patient_id=patient.id if patient else None,
+        hospital_id=payload.get("hospitalId"),
+        department=payload.get("department"),
+        status="Active",
+        last_login=datetime.utcnow(),
+    )
+    db.add(user)
+    await _log_audit(
+        db,
+        action="Created",
+        module="Authentication",
+        record_id=user.id,
+        user_name=user.name,
+        user_role=user.role,
+        hospital_id=user.hospital_id,
+        details=f"Registered new {user.role} account ({user.email or user.login_id})",
+    )
+    await db.commit()
+    await db.refresh(user)
+    if patient:
+        await db.refresh(patient)
+
+    access_token = create_access_token(user.id, extra_claims={"role": user.role, "hospitalId": user.hospital_id})
+    refresh_token = create_refresh_token(user.id)
+
+    return TokenResponse(
+        token=access_token,
+        access_token=access_token,
+        refresh_token=refresh_token,
+        token_type="bearer",
+        is_new_user=True,
+        patient_id=patient.id if patient else user.id,
+        uhid=patient.uhid if patient else "",
+        user=_build_user_response(user, patient),
+    )
+
+
+@router.post("/login", response_model=TokenResponse)
+async def login_credentials(
+    payload: LoginRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    """Real password-verified login against PostgreSQL users table for all Web & Mobile roles."""
+    ident = payload.identifier.strip()
+    if not ident or not payload.password:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Login ID / Email and password are required.",
+        )
+
+    stmt = select(User).where(
+        or_(
+            User.email.ilike(ident),
+            User.login_id.ilike(ident),
+            User.phone == ident,
+        )
+    )
+    res = await db.execute(stmt)
+    user = res.scalar_one_or_none()
+
+    if not user or not verify_password(payload.password, user.password_hash):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid credentials. Please verify your email/login ID and password.",
+        )
+
+    if user.status == "Disabled":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Access Denied: Account for {user.email or user.login_id} is disabled.",
+        )
+
+    patient: Optional[Patient] = None
+    if user.patient_id:
+        p_res = await db.execute(select(Patient).where(Patient.id == user.patient_id))
+        patient = p_res.scalar_one_or_none()
+
+    user.last_login = datetime.utcnow()
+    client_ip = request.client.host if request.client else "127.0.0.1"
+    await _log_audit(
+        db,
+        action="Login",
+        module="Authentication",
+        record_id=user.id,
+        user_name=user.name,
+        user_role=user.role,
+        hospital_id=user.hospital_id,
+        details=f"{user.role} signed in via credentials",
+        ip_address=client_ip,
+    )
+    await db.commit()
+
+    access_token = create_access_token(
+        user.id,
+        extra_claims={"role": user.role, "hospitalId": user.hospital_id},
+    )
+    refresh_token = create_refresh_token(user.id)
+
+    return TokenResponse(
+        token=access_token,
+        access_token=access_token,
+        refresh_token=refresh_token,
+        token_type="bearer",
+        is_new_user=False,
+        patient_id=patient.id if patient else user.id,
+        uhid=patient.uhid if patient else "",
+        user=_build_user_response(user, patient),
+    )
+
+
+@router.post("/google", response_model=TokenResponse)
+async def google_login(payload: Optional[Dict[str, Any]] = None, db: AsyncSession = Depends(get_db)):
+    """Google OAuth sign-in against PostgreSQL users/patients."""
+    if not payload or not isinstance(payload, dict) or not payload.get("email"):
+        raise HTTPException(
+            status_code=400,
+            detail="Google account email is required for sign in.",
+        )
+
+    email = payload["email"].strip().lower()
+    name = (payload.get("name") or email.split("@")[0]).strip()
+
+    stmt = select(User).where(User.email.ilike(email))
+    res = await db.execute(stmt)
+    user = res.scalar_one_or_none()
 
     is_new = False
-    if not patient:
+    patient: Optional[Patient] = None
+    if not user:
         is_new = True
         patient_id = f"pat_{uuid.uuid4().hex[:8]}"
         uhid = f"PT-{uuid.uuid4().int % 90000 + 10000}"
@@ -126,23 +348,34 @@ async def register_patient(payload: Dict[str, Any], db: AsyncSession = Depends(g
             id=patient_id,
             uhid=uhid,
             name=name,
-            phone=phone,
-            email=email if email else f"{phone}@vicare.internal",
+            email=email,
+            phone=f"+91{uuid.uuid4().int % 9000000000 + 1000000000}",
             date_of_birth=date(1995, 1, 1),
             gender="Not Specified",
             blood_group="Unknown",
         )
         db.add(patient)
+        user = User(
+            id=f"usr_{uuid.uuid4().hex[:8]}",
+            email=email,
+            login_id=email,
+            name=name,
+            password_hash=get_password_hash(uuid.uuid4().hex),
+            role="patient",
+            patient_id=patient.id,
+            status="Active",
+            last_login=datetime.utcnow(),
+        )
+        db.add(user)
         await db.commit()
         await db.refresh(patient)
-    else:
-        if name:
-            patient.name = name
-        await db.commit()
-        await db.refresh(patient)
+        await db.refresh(user)
+    elif user.patient_id:
+        p_res = await db.execute(select(Patient).where(Patient.id == user.patient_id))
+        patient = p_res.scalar_one_or_none()
 
-    access_token = create_access_token(patient.id)
-    refresh_token = create_refresh_token(patient.id)
+    access_token = create_access_token(user.id, extra_claims={"role": user.role, "hospitalId": user.hospital_id})
+    refresh_token = create_refresh_token(user.id)
 
     return TokenResponse(
         token=access_token,
@@ -150,181 +383,69 @@ async def register_patient(payload: Dict[str, Any], db: AsyncSession = Depends(g
         refresh_token=refresh_token,
         token_type="bearer",
         is_new_user=is_new,
-        patient_id=patient.id,
-        uhid=patient.uhid,
-        user=_build_user_dict(patient),
+        patient_id=patient.id if patient else user.id,
+        uhid=patient.uhid if patient else "",
+        user=_build_user_response(user, patient),
     )
 
 
-@router.post("/login", response_model=TokenResponse)
-async def login_credentials(payload: LoginRequest, db: AsyncSession = Depends(get_db)):
-    """Password/Identifier login for web portal and mobile app."""
-    ident = payload.identifier.lower().strip()
-    role_hint = (payload.role or "").lower()
+@router.get("/me")
+async def get_authenticated_user(
+    db: AsyncSession = Depends(get_db),
+    current_user_id: str = Depends(get_current_user_id),
+):
+    """Returns currently authenticated user details from database."""
+    res = await db.execute(select(User).where(User.id == current_user_id))
+    user = res.scalar_one_or_none()
+    if not user:
+        raise HTTPException(status_code=404, detail="Authenticated user not found")
 
-    # 1. Doctor login
-    if "doctor" in ident or "doctor" in role_hint:
-        stmt = select(Doctor)
-        res = await db.execute(stmt)
-        doc = res.scalars().first()
-        doc_id = doc.id if doc else "doc_01"
-        doc_name = doc.name if doc else "Dr. Sarah Jenkins"
-        doc_dept = doc.department if doc else "Cardiology"
-        hosp_id = doc.hospital_id if doc else "hosp_01"
+    patient: Optional[Patient] = None
+    if user.patient_id:
+        p_res = await db.execute(select(Patient).where(Patient.id == user.patient_id))
+        patient = p_res.scalar_one_or_none()
+    return _build_user_response(user, patient)
 
-        token = create_access_token(doc_id)
-        return TokenResponse(
-            token=token,
-            access_token=token,
-            refresh_token=create_refresh_token(doc_id),
-            token_type="bearer",
-            is_new_user=False,
-            patient_id=doc_id,
-            uhid="",
-            user={
-                "id": doc_id,
-                "name": doc_name,
-                "email": payload.identifier,
-                "role": "Doctor",
-                "department": doc_dept,
-                "hospitalId": hosp_id,
-                "status": "Active",
-            },
-        )
 
-    # 2. Super Admin login
-    if "superadmin" in ident:
-        token = create_access_token("usr_super_admin")
-        return TokenResponse(
-            token=token,
-            access_token=token,
-            refresh_token=create_refresh_token("usr_super_admin"),
-            token_type="bearer",
-            is_new_user=False,
-            patient_id="usr_super_admin",
-            uhid="",
-            user={
-                "id": "usr_super_admin",
-                "name": "System Super Admin",
-                "email": payload.identifier,
-                "role": "Super Admin",
-                "status": "Active",
-            },
-        )
+@router.post("/change-password")
+async def change_password(
+    payload: ChangePasswordRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user_id: str = Depends(get_current_user_id),
+):
+    """Updates password for the authenticated user."""
+    res = await db.execute(select(User).where(User.id == current_user_id))
+    user = res.scalar_one_or_none()
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
 
-    # 3. Hospital Admin login
-    if "admin" in ident or "admin" in role_hint:
-        token = create_access_token("usr_admin_01")
-        return TokenResponse(
-            token=token,
-            access_token=token,
-            refresh_token=create_refresh_token("usr_admin_01"),
-            token_type="bearer",
-            is_new_user=False,
-            patient_id="usr_admin_01",
-            uhid="",
-            user={
-                "id": "usr_admin_01",
-                "name": "Hospital Administrator",
-                "email": payload.identifier,
-                "role": "Hospital Admin",
-                "hospitalId": "hosp_01",
-                "status": "Active",
-            },
-        )
+    if payload.current_password and not verify_password(payload.current_password, user.password_hash):
+        raise HTTPException(status_code=400, detail="Current password is incorrect")
 
-    # 4. Receptionist login
-    if "reception" in ident or "reception" in role_hint:
-        token = create_access_token("usr_rec_01")
-        return TokenResponse(
-            token=token,
-            access_token=token,
-            refresh_token=create_refresh_token("usr_rec_01"),
-            token_type="bearer",
-            is_new_user=False,
-            patient_id="usr_rec_01",
-            uhid="",
-            user={
-                "id": "usr_rec_01",
-                "name": "Front Desk Receptionist",
-                "email": payload.identifier,
-                "role": "Receptionist",
-                "hospitalId": "hosp_01",
-                "status": "Active",
-            },
-        )
+    user.password_hash = get_password_hash(payload.new_password)
+    await db.commit()
+    return {"success": True, "message": "Password updated successfully"}
 
-    # 5. Patient login (phone or email lookup)
-    ident = payload.identifier.strip().lower()
-    stmt = select(Patient).where(
-        or_(Patient.phone == payload.identifier.strip(), Patient.email.ilike(ident), Patient.uhid.ilike(ident))
+
+@router.post("/forgot-password")
+async def forgot_password(payload: ForgotPasswordRequest, db: AsyncSession = Depends(get_db)):
+    """Validates email and logs password reset request in audit trail."""
+    res = await db.execute(select(User).where(User.email.ilike(payload.email.strip())))
+    user = res.scalar_one_or_none()
+    if not user:
+        raise HTTPException(status_code=404, detail="No registered account found for that email address.")
+    await _log_audit(
+        db,
+        action="Updated",
+        module="Authentication",
+        record_id=user.id,
+        user_name=user.name,
+        user_role=user.role,
+        hospital_id=user.hospital_id,
+        details=f"Password reset requested for {user.email}",
     )
-    result = await db.execute(stmt)
-    patient = result.scalar_one_or_none()
-
-    if not patient:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Account not found. Please check your credentials or create a new account.",
-        )
-
-    access_token = create_access_token(patient.id)
-    refresh_token = create_refresh_token(patient.id)
-
-    return TokenResponse(
-        token=access_token,
-        access_token=access_token,
-        refresh_token=refresh_token,
-        token_type="bearer",
-        is_new_user=False,
-        patient_id=patient.id,
-        uhid=patient.uhid or "PT-10001",
-        user=_build_user_dict(patient),
-    )
-
-
-@router.post("/google", response_model=TokenResponse)
-async def google_login(payload: Optional[Dict[str, Any]] = None, db: AsyncSession = Depends(get_db)):
-    """Google One-Tap sign in for Mobile App."""
-    email = "google.patient@vicare.internal"
-    name = "Google User"
-    if payload and isinstance(payload, dict):
-        email = (payload.get("email") or email).strip().lower()
-        name = (payload.get("name") or name).strip()
-
-    stmt = select(Patient).where(Patient.email == email)
-    result = await db.execute(stmt)
-    patient = result.scalar_one_or_none()
-
-    if not patient:
-        patient_id = f"pat_{uuid.uuid4().hex[:8]}"
-        uhid = f"PT-{uuid.uuid4().int % 90000 + 10000}"
-        patient = Patient(
-            id=patient_id,
-            uhid=uhid,
-            name=name,
-            email=email,
-            phone="+91 98765 00000",
-            gender="Not Specified",
-            blood_group="Unknown",
-        )
-        db.add(patient)
-        await db.commit()
-        await db.refresh(patient)
-
-    access_token = create_access_token(patient.id)
-    refresh_token = create_refresh_token(patient.id)
-
-    return TokenResponse(
-        token=access_token,
-        access_token=access_token,
-        refresh_token=refresh_token,
-        token_type="bearer",
-        is_new_user=False,
-        patient_id=patient.id,
-        uhid=patient.uhid,
-        user=_build_user_dict(patient),
-    )
+    await db.commit()
+    return {"success": True, "message": f"Password reset verified for {user.email}. Contact Super Admin if locked."}
 
 
 @router.post("/logout")
@@ -334,7 +455,7 @@ async def logout():
 
 
 @router.post("/refresh-token")
-async def refresh_access_token(payload: RefreshTokenRequest):
+async def refresh_access_token(payload: RefreshTokenRequest, db: AsyncSession = Depends(get_db)):
     """Issues new access token from refresh token."""
     from jose import JWTError, jwt
     from app.core.config import settings
@@ -343,8 +464,11 @@ async def refresh_access_token(payload: RefreshTokenRequest):
         data = jwt.decode(payload.refresh_token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
         if data.get("type") != "refresh":
             raise HTTPException(status_code=400, detail="Invalid token type")
-        patient_id = data.get("sub")
-        new_token = create_access_token(patient_id)
+        user_id = data.get("sub")
+        res = await db.execute(select(User).where(User.id == user_id))
+        user = res.scalar_one_or_none()
+        extra = {"role": user.role, "hospitalId": user.hospital_id} if user else None
+        new_token = create_access_token(user_id, extra_claims=extra)
         return {
             "token": new_token,
             "access_token": new_token,

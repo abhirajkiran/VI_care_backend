@@ -2,12 +2,15 @@ import uuid
 from datetime import datetime, timezone
 from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import select, or_
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import get_db
-from app.core.security import get_current_user_id, get_optional_current_user_id
+from app.core.security import get_optional_current_user_id, resolve_patient_id
+from app.models.admin import AuditLog
 from app.models.appointment import Appointment
+from app.models.notification import Notification
 from app.models.patient import Patient
+from app.models.user import User
 from app.schemas.appointment import (
     AppointmentCreate,
     AppointmentResponse,
@@ -34,16 +37,21 @@ async def get_appointments(
     db: AsyncSession = Depends(get_db),
     current_user_id: Optional[str] = Depends(get_optional_current_user_id),
 ):
-    """Returns visit appointments for patient app and web admin portal."""
+    """Returns visit appointments from PostgreSQL for mobile app and web admin portal."""
     stmt = select(Appointment)
 
-    # If patientId explicitly supplied, filter by it
     if patientId:
-        stmt = stmt.where(Appointment.patient_id == patientId)
-    elif current_user_id and (current_user_id.startswith("pt_") or current_user_id.startswith("patient_")):
-        p_check = await db.execute(select(Patient).where(Patient.id == current_user_id))
-        if p_check.scalar_one_or_none():
-            stmt = stmt.where(Appointment.patient_id == current_user_id)
+        resolved_pid = await resolve_patient_id(patientId, db)
+        stmt = stmt.where(or_(Appointment.patient_id == patientId, Appointment.patient_id == resolved_pid))
+    elif current_user_id:
+        user_res = await db.execute(select(User).where(User.id == current_user_id))
+        user = user_res.scalar_one_or_none()
+        if user and user.role.lower() == "patient" and user.patient_id:
+            stmt = stmt.where(Appointment.patient_id == user.patient_id)
+        elif not user:
+            p_check = await db.execute(select(Patient).where(Patient.id == current_user_id))
+            if p_check.scalar_one_or_none():
+                stmt = stmt.where(Appointment.patient_id == current_user_id)
 
     if doctorId and doctorId != "All":
         stmt = stmt.where(Appointment.doctor_id == doctorId)
@@ -55,10 +63,20 @@ async def get_appointments(
         stmt = stmt.where(Appointment.status.ilike(status))
     if date:
         try:
-            d_val = datetime.strptime(date, "%Y-%m-%d").date()
+            d_val = datetime.strptime(date.split("T")[0], "%Y-%m-%d").date()
             stmt = stmt.where(Appointment.appointment_date == d_val)
         except Exception:
             pass
+    if search:
+        q = f"%{search.strip().lower()}%"
+        stmt = stmt.where(
+            or_(
+                Appointment.patient_name.ilike(q),
+                Appointment.doctor_name.ilike(q),
+                Appointment.notes.ilike(q),
+                Appointment.token_number.ilike(q),
+            )
+        )
 
     stmt = stmt.order_by(Appointment.appointment_date.desc(), Appointment.created_at.desc())
     result = await db.execute(stmt)
@@ -72,37 +90,33 @@ async def book_appointment(
     db: AsyncSession = Depends(get_db),
     current_user_id: Optional[str] = Depends(get_optional_current_user_id),
 ):
-    """Books doctor appointment and issues an atomic daily Token number."""
-    search_id = payload.patient_id or current_user_id or "patient_01"
+    """Books doctor appointment in PostgreSQL and issues an atomic daily Token number."""
+    search_id = payload.patient_id or current_user_id
+    if search_id:
+        search_id = await resolve_patient_id(search_id, db)
 
-    # Find valid patient by ID or UHID to strictly satisfy ForeignKey constraint
-    stmt = select(Patient).where(
-        or_(
-            Patient.id == search_id,
-            Patient.uhid == search_id,
-            Patient.id == current_user_id,
-            Patient.uhid == current_user_id,
+    patient: Optional[Patient] = None
+    if search_id:
+        stmt = select(Patient).where(
+            or_(
+                Patient.id == search_id,
+                Patient.uhid == search_id,
+            )
         )
-    )
-    result = await db.execute(stmt)
-    patient = result.scalar_one_or_none()
+        result = await db.execute(stmt)
+        patient = result.scalar_one_or_none()
 
-    if patient:
-        patient_id = patient.id
-        patient_name = payload.patient_name or patient.name
-    else:
-        # Safe fallback to any valid patient in DB to guarantee FK integrity
-        fallback_stmt = select(Patient).limit(1)
-        fallback_res = await db.execute(fallback_stmt)
-        fb_patient = fallback_res.scalar_one_or_none()
-        patient_id = fb_patient.id if fb_patient else "patient_01"
-        patient_name = payload.patient_name or (fb_patient.name if fb_patient else "Patient")
+    if not patient:
+        raise HTTPException(
+            status_code=404,
+            detail="Patient record not found. Please register or select a valid patient.",
+        )
 
+    patient_id = patient.id
+    patient_name = payload.patient_name or patient.name
     appt_date = payload.appointment_date or datetime.now(timezone.utc).date()
 
-    # Generate atomic daily token (e.g. A-14)
     token_str, seq = await generate_token(db, payload.doctor_id, appt_date)
-
     appt_id = f"APT-{uuid.uuid4().int % 90000 + 10000}"
     patients_ahead = max(0, seq - 1)
     est_wait = patients_ahead * 10 + 10
@@ -129,9 +143,34 @@ async def book_appointment(
         notes=payload.notes,
     )
     db.add(appt)
+    db.add(
+        Notification(
+            id=f"notif_{uuid.uuid4().hex[:8]}",
+            patient_id=patient_id,
+            hospital_id=payload.hospital_id,
+            title="Appointment Confirmed",
+            body=f"Booking confirmed with {payload.doctor_name} at {payload.hospital_name} on {appt_date} ({payload.time_slot}). Token #{token_str}.",
+            is_read=False,
+            category="appointment",
+            priority="Info",
+            action_route=appt_id,
+            related_id=appt_id,
+        )
+    )
+    db.add(
+        AuditLog(
+            id=f"AUD-{uuid.uuid4().hex[:8].upper()}",
+            hospital_id=payload.hospital_id,
+            action="Created",
+            module="Appointments",
+            record_id=appt_id,
+            user_name=patient_name,
+            user_role="Patient",
+            details=f"Booked consultation with {payload.doctor_name} (Token #{token_str})",
+        )
+    )
     await db.commit()
     await db.refresh(appt)
-
     return AppointmentResponse.model_validate(appt)
 
 
@@ -154,7 +193,7 @@ async def cancel_appointment(
     payload: CancelAppointmentRequest,
     db: AsyncSession = Depends(get_db),
 ):
-    """Cancels a scheduled appointment."""
+    """Cancels a scheduled appointment in PostgreSQL."""
     stmt = select(Appointment).where(Appointment.id == appointment_id)
     result = await db.execute(stmt)
     appt = result.scalar_one_or_none()
@@ -163,6 +202,20 @@ async def cancel_appointment(
 
     appt.status = "cancelled"
     appt.notes = f"Cancelled: {payload.reason}"
+    db.add(
+        Notification(
+            id=f"notif_{uuid.uuid4().hex[:8]}",
+            patient_id=appt.patient_id,
+            hospital_id=appt.hospital_id,
+            title="Appointment Cancelled",
+            body=f"Your appointment with {appt.doctor_name} on {appt.appointment_date} has been cancelled ({payload.reason}).",
+            is_read=False,
+            category="appointment",
+            priority="Warning",
+            action_route=appt.id,
+            related_id=appt.id,
+        )
+    )
     await db.commit()
     return {"success": True, "message": "Appointment cancelled successfully"}
 
@@ -174,7 +227,7 @@ async def reschedule_appointment(
     payload: RescheduleAppointmentRequest,
     db: AsyncSession = Depends(get_db),
 ):
-    """Reschedules a scheduled appointment to a new date and time slot."""
+    """Reschedules an appointment in PostgreSQL to a new date and time slot."""
     stmt = select(Appointment).where(Appointment.id == appointment_id)
     result = await db.execute(stmt)
     appt = result.scalar_one_or_none()
@@ -184,6 +237,20 @@ async def reschedule_appointment(
     appt.appointment_date = payload.date
     appt.time_slot = payload.time_slot
     appt.status = "scheduled"
+    db.add(
+        Notification(
+            id=f"notif_{uuid.uuid4().hex[:8]}",
+            patient_id=appt.patient_id,
+            hospital_id=appt.hospital_id,
+            title="Appointment Rescheduled",
+            body=f"Appointment with {appt.doctor_name} moved to {payload.date} at {payload.time_slot}.",
+            is_read=False,
+            category="appointment",
+            priority="Info",
+            action_route=appt.id,
+            related_id=appt.id,
+        )
+    )
     await db.commit()
     await db.refresh(appt)
     return AppointmentResponse.model_validate(appt)
@@ -196,7 +263,7 @@ async def update_appointment_status(
     payload: UpdateAppointmentStatusRequest,
     db: AsyncSession = Depends(get_db),
 ):
-    """Updates appointment status (scheduled, in_progress, completed, cancelled, no_show)."""
+    """Updates appointment status in PostgreSQL."""
     stmt = select(Appointment).where(Appointment.id == appointment_id)
     result = await db.execute(stmt)
     appt = result.scalar_one_or_none()
@@ -214,7 +281,7 @@ async def check_in(
     payload: CheckInRequest,
     db: AsyncSession = Depends(get_db),
 ):
-    """Checks in patient on arrival and activates token queue position."""
+    """Checks in patient on arrival and activates queue presence."""
     stmt = select(Appointment).where(Appointment.id == payload.appointment_id)
     result = await db.execute(stmt)
     appt = result.scalar_one_or_none()
@@ -222,6 +289,18 @@ async def check_in(
         raise HTTPException(status_code=404, detail="Appointment not found")
 
     appt.status = "checkedIn"
+    db.add(
+        AuditLog(
+            id=f"AUD-{uuid.uuid4().hex[:8].upper()}",
+            hospital_id=appt.hospital_id,
+            action="Status Changed",
+            module="Appointments",
+            record_id=appt.id,
+            user_name=appt.patient_name,
+            user_role="Patient",
+            details=f"Patient checked in for Token #{appt.token_number}",
+        )
+    )
     await db.commit()
     await db.refresh(appt)
     return AppointmentResponse.model_validate(appt)
@@ -229,7 +308,7 @@ async def check_in(
 
 @router.get("/{appointment_id}/queue", response_model=QueueStatusResponse)
 async def get_queue_status(appointment_id: str, db: AsyncSession = Depends(get_db)):
-    """Returns live queue status (now serving token and estimated wait time)."""
+    """Returns live queue status from PostgreSQL."""
     stmt = select(Appointment).where(Appointment.id == appointment_id)
     result = await db.execute(stmt)
     appt = result.scalar_one_or_none()
@@ -240,6 +319,6 @@ async def get_queue_status(appointment_id: str, db: AsyncSession = Depends(get_d
         appointment_id=appt.id,
         token_number=appt.token_number,
         now_serving_token=appt.now_serving_token or "A-01",
-        patients_ahead=appt.patients_ahead,
-        estimated_wait_minutes=appt.estimated_wait_minutes,
+        patients_ahead=appt.patients_ahead or 0,
+        estimated_wait_minutes=appt.estimated_wait_minutes or 0,
     )

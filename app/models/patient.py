@@ -24,6 +24,14 @@ class Patient(Base, TimestampMixin):
     emergency_contact_relation = Column(String(50), default="")
     allergies = Column(ARRAY(String), default=list)
     chronic_conditions = Column(ARRAY(String), default=list)
+    department = Column(String(100), default="General Medicine")
+    status = Column(String(30), default="Active")
+    city = Column(String(100), default="")
+    state = Column(String(100), default="")
+    country = Column(String(100), default="India")
+    postal_code = Column(String(20), default="")
+    insurance_provider = Column(String(150), nullable=True)
+    policy_number = Column(String(100), nullable=True)
 
     # Relationships
     family_members = relationship("FamilyMember", back_populates="patient", cascade="all, delete-orphan")
